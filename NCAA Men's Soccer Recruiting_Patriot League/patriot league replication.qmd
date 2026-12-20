@@ -1,0 +1,974 @@
+---
+title: "Patriot League Replication"
+author: "Adric Rosato"
+format:
+  html:
+    embed-resources: true
+    code-fold: true
+    toc: true
+    page-layout: full
+editor: source
+---
+
+# Data Preparation
+
+```{r}
+library(readxl)
+library(tidyverse)
+library(lmtest)
+library(sandwich)
+library(car)
+library(gt)
+```
+
+## Import and Combine Seasons
+
+```{r}
+soccer_raw <- map_dfr(2021:2026, function(year) {
+
+  read_excel("pattyleaguedata.xlsx",
+             sheet = as.character(year),
+             range = "A2:K24") %>%
+    mutate(School = trimws(School)) %>%
+    pivot_longer(-School,
+                 names_to = "school",
+                 values_to = "value") %>%
+    pivot_wider(names_from = School,
+                values_from = value) %>%
+    mutate(season = year)
+})
+```
+
+## Rename Variables
+
+```{r}
+soccer <- soccer_raw %>%
+  rename(
+    league_pct = `League PCT`,
+    overall_pct = `Overall PCT`,
+    internationals = Internationals,
+    transfers = Transfers,
+    international_transfers = `International and transferred`,
+    freshmen = Freshmen,
+    sophomores = Sophomores,
+    juniors = Juniors,
+    seniors = Seniors,
+    fifth_years = `Fifth-Years`,
+    playoffs = Playoffs,
+    coach_tenure = `Head Coach Tenure`,
+    lagged_endowment = `Lagged Endowment`
+  )
+```
+
+## Head Coach Change
+
+```{r}
+soccer <- soccer %>%
+  mutate(
+    coach_change = if_else(coach_tenure == 1, 1, 0)
+  )
+
+soccer %>%
+  filter(coach_change == 1) %>%
+  select(school, season, coach_tenure)
+```
+
+## Roster Composition
+
+```{r}
+soccer <- soccer %>%
+  mutate(
+    underclassmen = freshmen + sophomores,
+    upperclassmen = juniors + seniors + fifth_years,
+    roster_size = underclassmen + upperclassmen,
+
+    underclass_share = 100 * underclassmen / roster_size,
+    upperclass_share = 100 * upperclassmen / roster_size,
+    international_share = 100 * internationals / roster_size,
+    transfer_share = 100 * transfers / roster_size,
+    international_transfer_share =
+      100 * international_transfers / roster_size
+  )
+```
+
+## Performance and Controls
+
+```{r}
+soccer <- soccer %>%
+  select(-league_pct, -overall_pct) %>%
+  left_join(
+    soccer_raw %>%
+      transmute(
+        school, season,
+        league_pct = 100 * `League PCT`,
+        overall_pct = 100 * `Overall PCT`
+      ),
+    by = c("school", "season")
+  ) %>%
+  arrange(school, season)
+```
+
+## Recruiting Categories and Data Validation
+
+```{r}
+soccer <- soccer %>%
+  mutate(
+    domestic_transfers = transfers - international_transfers,
+    international_nontransfers = internationals - international_transfers,
+    domestic_nontransfers = roster_size - internationals - domestic_transfers
+  )
+
+dim(soccer)
+sum(is.na(soccer))
+anyDuplicated(soccer[c("school", "season")])
+table(soccer$playoffs)
+
+stopifnot(
+  nrow(soccer) == 60,
+  n_distinct(soccer$school) == 10,
+  n_distinct(soccer$season) == 6,
+  anyDuplicated(soccer[c("school", "season")]) == 0,
+  !anyNA(soccer),
+  all(soccer$playoffs %in% c(0, 1)),
+  all(soccer$league_pct >= 0 & soccer$league_pct <= 100),
+  all(soccer$domestic_transfers >= 0),
+  all(soccer$international_nontransfers >= 0),
+  all(soccer$domestic_nontransfers >= 0),
+  all(soccer$international_transfers >= 0),
+  all(soccer$domestic_transfers + soccer$international_nontransfers +
+      soccer$international_transfers + soccer$domestic_nontransfers ==
+      soccer$roster_size)
+)
+```
+
+# Empirical Models
+
+All four models include team and season fixed effects and lagged endowment. Coaching change is tested separately.
+
+## Model 1 — Conference PCT
+
+```{r}
+model1 <- lm(
+  league_pct ~ internationals + transfers + upperclassmen +
+    roster_size + lagged_endowment + factor(school) + factor(season),
+  data = soccer
+)
+```
+
+## Model 2 — Postseason Qualification
+
+```{r}
+model2 <- lm(
+  playoffs ~ internationals + transfers + upperclassmen +
+    roster_size + lagged_endowment + factor(school) + factor(season),
+  data = soccer
+)
+```
+
+## Models 3 and 4 — Alternative Recruiting Categories
+
+```{r}
+model3 <- lm(
+  league_pct ~ international_nontransfers +
+    domestic_transfers + international_transfers +
+    upperclassmen + roster_size +
+    lagged_endowment + factor(school) + factor(season),
+  data = soccer
+)
+
+model4 <- lm(
+  playoffs ~ international_nontransfers +
+    domestic_transfers + international_transfers +
+    upperclassmen + roster_size +
+    lagged_endowment + factor(school) + factor(season),
+  data = soccer
+)
+```
+
+## White’s Robust Standard Errors
+
+```{r}
+white_vcov <- function(m) {
+  vcovHC(m, type = "HC1")
+}
+
+white_results <- function(m) {
+  coeftest(m, vcov. = white_vcov(m), df = df.residual(m))
+}
+
+models <- list(
+  "Model 1" = model1,
+  "Model 2" = model2,
+  "Model 3" = model3,
+  "Model 4" = model4
+)
+
+stopifnot(all(map_int(models, nobs) == 60))
+
+main_variables <- c(
+  "internationals", "transfers", "upperclassmen",
+  "roster_size", "lagged_endowment"
+)
+
+recruiting_variables <- c(
+  "international_nontransfers", "domestic_transfers",
+  "international_transfers", "upperclassmen", "roster_size",
+  "lagged_endowment"
+)
+
+recruiting_hypotheses <- c(
+  "international_transfers = domestic_transfers",
+  "international_nontransfers = international_transfers",
+  "international_nontransfers = domestic_transfers"
+)
+
+robust_f <- function(m, h) {
+  linearHypothesis(m, h, vcov. = white_vcov(m), test = "F")
+}
+```
+
+# Tables, Figure, and Equations
+
+## Table 1: Descriptive Statistics
+
+```{r}
+table1 <- soccer %>%
+  transmute(
+    "Conference PCT (%)" = league_pct,
+    "Playoff qualification (0/1)" = playoffs,
+    "International players" = internationals,
+    "Transfers" = transfers,
+    "Upperclassmen" = upperclassmen,
+    "International transfers" = international_transfers,
+    "Roster size" = roster_size,
+    "Lagged endowment" = lagged_endowment,
+    "Domestic transfers" = transfers - international_transfers,
+    "International non-transfers" = internationals - international_transfers
+  ) %>%
+  pivot_longer(everything(),
+               names_to = "Variable",
+               values_to = "Value") %>%
+  summarise(
+    Mean = mean(Value),
+    SD = sd(Value),
+    Min = min(Value),
+    Max = max(Value),
+    .by = Variable
+  )
+
+
+table1 %>%
+  gt() %>%
+  tab_header(
+    title = md("**TABLE 1**"),
+    subtitle = "Descriptive Statistics, 2021–2026"
+  ) %>%
+  fmt_number(
+    columns = c(Mean, SD, Min, Max),
+    decimals = 2
+  ) %>%
+  cols_width(
+    Variable ~ px(300),
+    everything() ~ px(120)
+  ) %>%
+  cols_align(
+    align = "right",
+    columns = c(Mean, SD, Min, Max)
+  ) %>%
+  tab_options(
+    table.font.names = "Times New Roman",
+    table.font.size = px(18),
+    table.font.color = "black",
+    table.background.color = "white",
+    column_labels.font.weight = "bold",
+    data_row.padding = px(7),
+    table_body.hlines.style = "none",
+    heading.align = "center"
+  ) %>%
+  tab_source_note(
+    source_note = "Note: 60 team-season observations."
+
+  )
+```
+
+## Figure 1: Evolution of Recruiting Composition
+
+```{r}
+#| fig-width: 9
+#| fig-height: 5.2
+#| dpi: 180
+#| fig-align: center
+recruiting_trends <- soccer %>%
+  group_by(season) %>%
+  summarise(
+    "International Non-Transfers" = mean(international_nontransfers),
+    "Domestic Transfers" = mean(domestic_transfers),
+    "International Transfers" = mean(international_transfers),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    cols = -season,
+    names_to = "Recruiting",
+    values_to = "Average"
+  )
+
+ggplot(recruiting_trends,
+       aes(x = season, y = Average, color = Recruiting)) +
+  geom_line(linewidth = 1) +
+  scale_x_continuous(breaks = 2021:2026) +
+  scale_y_continuous(limits = c(0, NA)) +
+  scale_color_manual(values = c(
+    "International Non-Transfers" = "darkblue",
+    "Domestic Transfers" = "darkred",
+    "International Transfers" = "darkgreen"
+  )) +
+  labs(
+    title = "FIGURE 1",
+    subtitle = "Evolution of Recruiting Composition",
+    x = "Season",
+    y = "Average Players per Team",
+    color = NULL
+  ) +
+  theme_classic(base_family = "Times New Roman",
+                base_size = 17) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "bottom",
+    legend.text = element_text(size = 12)
+  )
+```
+
+## Equation (1): Main Specification
+
+$$
+y_{it} = \beta_0 + \beta_1 I_{it} + \beta_2 T_{it}
++ \beta_3 U_{it} + \beta_4 R_{it}
++ \beta_5 E_{i,t-1} + a_i + b_t + u_{it}
+$$
+
+## Table 2: Fixed Effects Estimations of Team Performance
+
+```{r}
+regression_column <- function(m, variables) {
+  results <- white_results(m)
+  binary <- all(model.response(model.frame(m)) %in% c(0, 1))
+
+  values <- sapply(variables, function(v) {
+    c(
+      sprintf(if (v == "lagged_endowment" || binary) "%.4f" else "%.3f",
+              results[v, 1]),
+      if (results[v, 4] < 0.0001) "(<0.0001)" else
+        sprintf("(%.4f)", results[v, 4])
+    )
+  })
+
+  c(
+    as.vector(values),
+    "Yes", "Yes", as.character(nobs(m)),
+    sprintf("%.4f", summary(m)$r.squared),
+    sprintf("%.4f", summary(m)$adj.r.squared)
+  )
+}
+
+main_labels <- c(
+  "International players", "Transfers", "Upperclassmen",
+  "Roster size", "Lagged endowment"
+)
+
+fit_labels <- c("Team fixed effects", "Season fixed effects",
+                "Observations", "R²", "Adjusted R²")
+
+table2 <- tibble(
+  Variable = c(as.vector(rbind(main_labels, rep("", length(main_labels)))),
+               fit_labels),
+  M1 = regression_column(model1, main_variables),
+  M2 = regression_column(model2, main_variables)
+)
+
+table2 %>%
+  gt() %>%
+  tab_header(
+    title = md("**TABLE 2**"),
+    subtitle = "Fixed Effects Estimations of Team Performance"
+  ) %>%
+  tab_spanner(label = "Conference PCT (%)", columns = M1) %>%
+  tab_spanner(label = "Postseason Qualification", columns = M2) %>%
+  cols_label(M1 = "(1)", M2 = "(2)") %>%
+  cols_width(Variable ~ px(300), everything() ~ px(215)) %>%
+  cols_align(align = "center", columns = c(M1, M2)) %>%
+  tab_style(
+    style = cell_text(style = "italic", color = "gray40"),
+    locations = cells_body(rows = Variable == "")
+  ) %>%
+  opt_row_striping() %>%
+  tab_options(
+    table.font.names = "Times New Roman",
+    table.font.size = px(18),
+    table.font.color = "black",
+    table.background.color = "white",
+    column_labels.font.weight = "bold",
+    data_row.padding = px(5),
+    table_body.hlines.style = "none",
+    heading.align = "center"
+  ) %>%
+  tab_source_note(
+    source_note = "Note: p-values in parentheses use White's robust standard errors (HC1)."
+  ) %>%
+  tab_source_note(
+    source_note = "Sample: 10 teams, 2021–2026. R² includes the fixed effects."
+  )
+```
+
+## Equation (2): Alternative Recruiting Categories
+
+$$
+y_{it} = \beta_0 + \delta_1 IN_{it} + \delta_2 DT_{it}
++ \delta_3 IT_{it} + \delta_4 U_{it}
++ \delta_5 R_{it} + \delta_6 E_{i,t-1}
++ a_i + b_t + u_{it}
+$$
+
+## Table 3: Recruiting Categories and Team Performance
+
+```{r}
+recruiting_labels <- c(
+  "International non-transfers", "Domestic transfers",
+  "International transfers", "Upperclassmen", "Roster size",
+  "Lagged endowment"
+)
+
+recruiting_column <- function(m) {
+  tests <- sapply(recruiting_hypotheses, function(h) {
+    sprintf("%.4f", robust_f(m, h)[2, "Pr(>F)"])
+  })
+
+  c(regression_column(m, recruiting_variables), "", unname(tests))
+}
+
+table3 <- tibble(
+  Variable = c(
+    as.vector(rbind(recruiting_labels, rep("", length(recruiting_labels)))),
+    fit_labels,
+    "Coefficient equality tests (p-values)",
+    "Intl. transfers vs. domestic transfers",
+    "Intl. non-transfers vs. intl. transfers",
+    "Intl. non-transfers vs. domestic transfers"
+  ),
+  M3 = recruiting_column(model3),
+  M4 = recruiting_column(model4)
+)
+
+table3 %>%
+  gt() %>%
+  tab_header(
+    title = md("**TABLE 3**"),
+    subtitle = "Recruiting Categories and Team Performance"
+  ) %>%
+  tab_spanner(label = "Conference PCT (%)", columns = M3) %>%
+  tab_spanner(label = "Postseason Qualification", columns = M4) %>%
+  cols_label(M3 = "(3)", M4 = "(4)") %>%
+  cols_width(Variable ~ px(370), everything() ~ px(215)) %>%
+  cols_align(align = "center", columns = c(M3, M4)) %>%
+  tab_style(
+    style = cell_text(style = "italic", color = "gray40"),
+    locations = cells_body(columns = c(M3, M4), rows = Variable == "")
+  ) %>%
+  tab_style(
+    style = cell_text(weight = "bold"),
+    locations = cells_body(rows = Variable == "Coefficient equality tests (p-values)")
+  ) %>%
+  opt_row_striping() %>%
+  tab_options(
+    table.font.names = "Times New Roman",
+    table.font.size = px(18),
+    table.font.color = "black",
+    table.background.color = "white",
+    column_labels.font.weight = "bold",
+    data_row.padding = px(5),
+    table_body.hlines.style = "none",
+    heading.align = "center"
+  ) %>%
+  tab_source_note(source_note = "Note: Domestic non-transfers are the reference category.") %>%
+  tab_source_note(source_note = "P-values in parentheses use White's robust standard errors (HC1).") %>%
+  tab_source_note(source_note = "Coefficient equality tests report unadjusted p-values.") %>%
+  tab_source_note(source_note = "Sample: 10 teams, 2021–2026. R² includes the fixed effects.")
+```
+
+# Model Diagnostics and Additional Analysis
+
+## Regression Output
+
+```{r}
+lapply(models, summary)
+
+lapply(models, function(m) {
+  results <- white_results(m)
+  terms <- intersect(c(main_variables, recruiting_variables), rownames(results))
+  results[terms, , drop = FALSE]
+})
+```
+
+## Breusch–Pagan Tests
+
+```{r}
+bp_test <- function(m) {
+
+  residualsq <- residuals(m)^2
+
+  # Regress squared residuals on the original regressors, including dummies.
+  auxiliary <- lm.fit(x = model.matrix(m), y = residualsq)
+
+  n <- length(residualsq)
+  q <- auxiliary$rank - 1
+  r_squared <- 1 - sum(auxiliary$residuals^2) /
+    sum((residualsq - mean(residualsq))^2)
+  LM <- n * r_squared
+
+  tibble(
+    Observations = n,
+    Restrictions = q,
+    LM = LM,
+    Critical_value = qchisq(0.95, df = q),
+    P_value = pchisq(LM, df = q, lower.tail = FALSE)
+  )
+}
+
+
+bind_rows(
+  "Model 1" = bp_test(model1),
+  "Model 3" = bp_test(model3),
+  .id = "Model"
+)
+```
+
+Models 2 and 4 are linear probability models. White’s robust standard errors are used for all four models.
+
+## Joint Significance of Fixed Effects
+
+```{r}
+fixed_effect_tests <- function(m) {
+
+  no_school <- update(m, . ~ . - factor(school))
+  no_season <- update(m, . ~ . - factor(season))
+  pooled <- update(m, . ~ . - factor(school) - factor(season))
+
+  print(anova(no_school, m))
+  print(anova(no_season, m))
+  print(anova(pooled, m))
+
+  # Each row of the restriction matrix tests one fixed effect.
+  coefficients <- names(coef(m))
+  restrictions <- diag(length(coefficients))
+  colnames(restrictions) <- coefficients
+
+  school_terms <- startsWith(coefficients, "factor(school)")
+  season_terms <- startsWith(coefficients, "factor(season)")
+
+  print(linearHypothesis(
+    m, restrictions[school_terms, , drop = FALSE],
+    vcov. = white_vcov(m), test = "F"
+  ))
+
+  print(linearHypothesis(
+    m, restrictions[season_terms, , drop = FALSE],
+    vcov. = white_vcov(m), test = "F"
+  ))
+}
+
+
+for (m in models) {
+  fixed_effect_tests(m)
+}
+```
+
+## Joint Significance of Roster Composition
+
+```{r}
+for (m in models[1:2]) {
+  print(robust_f(m, c("internationals = 0", "transfers = 0", "upperclassmen = 0")))
+}
+
+for (m in models[3:4]) {
+  print(robust_f(m, c("international_nontransfers = 0",
+                      "domestic_transfers = 0", "international_transfers = 0")))
+}
+```
+
+## Multicollinearity
+
+```{r}
+correlation_vars <- c(
+  "internationals", "transfers", "upperclassmen", "roster_size",
+  "coach_change", "coach_tenure", "lagged_endowment"
+)
+
+correlation_data <- soccer %>%
+  select(school, season, all_of(correlation_vars)) %>%
+  drop_na()
+
+round(cor(correlation_data[correlation_vars]), 3)
+
+within_data <- sapply(correlation_vars, function(v) {
+  residuals(lm(
+    reformulate(c("factor(school)", "factor(season)"), response = v),
+    data = correlation_data
+  ))
+})
+
+# A variable fully explained by fixed effects has no remaining variation.
+within_sd <- apply(within_data, 2, sd)
+within_sd
+within_data <- within_data[, within_sd > 1e-8, drop = FALSE]
+round(cor(within_data), 3)
+```
+
+## Multicollinearity — Alternative Models
+
+```{r}
+round(cor(soccer[recruiting_variables]), 3)
+
+within_recruiting <- sapply(recruiting_variables, function(v) {
+  residuals(lm(
+    reformulate(c("factor(school)", "factor(season)"), response = v),
+    data = soccer
+  ))
+})
+
+round(cor(within_recruiting), 3)
+```
+
+## Coaching Change and Coaching Tenure
+
+```{r}
+coach_pct <- update(model1, . ~ . + coach_change)
+coach_qualification <- update(model2, . ~ . + coach_change)
+
+coaching_comparison <- tibble(
+  Outcome = c("Conference PCT", "Postseason qualification"),
+  Adjusted_R2_without_change = c(summary(model1)$adj.r.squared,
+                                 summary(model2)$adj.r.squared),
+  Adjusted_R2_with_change = c(summary(coach_pct)$adj.r.squared,
+                              summary(coach_qualification)$adj.r.squared),
+  Coaching_change_p = c(white_results(coach_pct)["coach_change", 4],
+                       white_results(coach_qualification)["coach_change", 4])
+)
+knitr::kable(coaching_comparison, digits = 4)
+
+anova(model1, coach_pct)
+anova(model2, coach_qualification)
+robust_f(coach_pct, "coach_change = 0")
+robust_f(coach_qualification, "coach_change = 0")
+```
+
+Adjusted R² falls for conference PCT but rises slightly for postseason qualification. Coaching change is statistically insignificant in both specifications. It is excluded from the four main models.
+
+```{r}
+control_data <- soccer %>%
+  select(school, season, league_pct, playoffs,
+         all_of(correlation_vars)) %>%
+  drop_na()
+
+compare_controls <- function(outcome) {
+
+  baseline <- lm(
+    reformulate(
+      c("internationals", "transfers", "upperclassmen", "roster_size",
+        "coach_change", "factor(school)", "factor(season)"),
+      response = outcome
+    ),
+    data = control_data
+  )
+
+  with_endowment <- update(baseline, . ~ . + lagged_endowment)
+  with_tenure <- update(baseline, . ~ . + coach_tenure)
+  with_both <- update(baseline, . ~ . + lagged_endowment + coach_tenure)
+
+  candidates <- list(
+    Baseline = baseline,
+    Endowment = with_endowment,
+    Tenure = with_tenure,
+    Both = with_both
+  )
+
+  for (name in names(candidates)) {
+    m <- candidates[[name]]
+    cat("\n", name, "\n")
+    results <- coef(summary(m))
+    print(results[intersect(correlation_vars, rownames(results)),
+                  , drop = FALSE])
+    print(c(
+      Observations = nobs(m),
+      R_squared = summary(m)$r.squared,
+      Adjusted_R_squared = summary(m)$adj.r.squared
+    ))
+  }
+}
+
+compare_controls("league_pct")
+compare_controls("playoffs")
+```
+
+## Recruiting Category Hypothesis Tests
+
+```{r}
+for (m in models[3:4]) {
+  for (h in recruiting_hypotheses) {
+    print(robust_f(m, h))
+  }
+}
+```
+
+## Models With and Without Lagged Endowment
+
+```{r}
+endowment_models <- models
+original_models <- lapply(endowment_models, function(m) {
+  update(m, . ~ . - lagged_endowment)
+})
+
+stopifnot(all(map2_lgl(original_models, endowment_models, function(m0, m1) {
+  identical(rownames(model.frame(m0)), rownames(model.frame(m1)))
+})))
+```
+
+## Model Fit and Endowment F-Tests
+
+```{r}
+endowment_comparison <- map_dfr(1:4, function(i) {
+  m0 <- original_models[[i]]
+  m1 <- endowment_models[[i]]
+
+  results <- white_results(m1)
+  test <- linearHypothesis(m1, "lagged_endowment = 0",
+                           vcov. = white_vcov(m1), test = "F")
+
+  tibble(
+    Model = i,
+    Observations = nobs(m1),
+    R2_without = summary(m0)$r.squared,
+    R2_with = summary(m1)$r.squared,
+    Adjusted_R2_without = summary(m0)$adj.r.squared,
+    Adjusted_R2_with = summary(m1)$adj.r.squared,
+    Change_adjusted_R2 = Adjusted_R2_with - Adjusted_R2_without,
+    Endowment_coefficient = results["lagged_endowment", 1],
+    Endowment_SE = results["lagged_endowment", 2],
+    F_statistic = test[2, "F"],
+    P_value = test[2, "Pr(>F)"]
+  )
+})
+
+endowment_comparison %>%
+  mutate(P_value = format.pval(P_value, digits = 4, eps = 0.0001)) %>%
+  knitr::kable(digits = 4)
+```
+
+## Changes in Coefficients and Standard Errors
+
+```{r}
+endowment_coefficients <- map_dfr(1:4, function(i) {
+  before <- white_results(original_models[[i]])
+  after <- white_results(endowment_models[[i]])
+
+  terms <- if (i <= 2) {
+    c("internationals", "transfers", "upperclassmen",
+      "roster_size")
+  } else {
+    c("international_nontransfers", "domestic_transfers",
+      "international_transfers", "upperclassmen", "roster_size")
+  }
+  terms <- intersect(terms, rownames(before))
+
+  tibble(
+    Model = i,
+    Variable = terms,
+    Coefficient_without = before[terms, 1],
+    Coefficient_with = after[terms, 1],
+    SE_without = before[terms, 2],
+    SE_with = after[terms, 2],
+    P_without = before[terms, 4],
+    P_with = after[terms, 4]
+  )
+})
+
+knitr::kable(endowment_coefficients, digits = 4)
+```
+
+## Recruiting Category Comparisons Without Endowment
+
+```{r}
+for (m in original_models[3:4]) {
+  print(linearHypothesis(m,
+    "international_transfers = domestic_transfers",
+    vcov. = white_vcov(m), test = "F"))
+
+  print(linearHypothesis(m,
+    "international_nontransfers = international_transfers",
+    vcov. = white_vcov(m), test = "F"))
+
+  print(linearHypothesis(m,
+    "international_nontransfers = domestic_transfers",
+    vcov. = white_vcov(m), test = "F"))
+}
+```
+
+## Linear Probability Model Checks
+
+```{r}
+lpm_checks <- lapply(models[c(2, 4)], function(m) {
+  predictions <- fitted(m)
+  tibble(
+    Minimum = min(predictions),
+    Maximum = max(predictions),
+    Below_zero = sum(predictions < 0),
+    Above_one = sum(predictions > 1)
+  )
+})
+
+bind_rows(lpm_checks, .id = "Model")
+```
+
+White’s robust standard errors address heteroskedasticity but do not account for potential dependence between observations.
+
+## Reverse Causality — Previous Season Performance
+
+```{r}
+soccer_lagged <- soccer %>%
+  group_by(school) %>%
+  arrange(season, .by_group = TRUE) %>%
+  mutate(
+    lagged_performance = lag(league_pct),
+    change_transfers = transfers - lag(transfers)
+  ) %>%
+  ungroup() %>%
+  filter(season > 2021)
+
+reverse_model <- lm(
+  change_transfers ~ lagged_performance +
+    factor(school) + factor(season),
+  data = soccer_lagged
+)
+
+summary(reverse_model)
+bp_test(reverse_model)
+
+white_results(reverse_model)["lagged_performance", , drop = FALSE]
+```
+
+Changes in transfer representation include arrivals and departures. This regression does not establish that reverse causality is absent.
+
+# Supplementary Results
+
+## Supplementary Table A — Six-Year Averages by University
+
+```{r}
+university_summary <- soccer %>%
+  group_by(school) %>%
+  summarise(
+    internationals = mean(internationals),
+    transfers = mean(transfers),
+    upperclassmen = mean(upperclassmen),
+    roster_size = mean(roster_size),
+    league_pct = mean(league_pct),
+    playoff_rate = mean(playoffs) * 100,
+    .groups = "drop"
+  ) %>%
+  arrange(school)
+
+university_summary %>%
+  gt() %>%
+  tab_header(
+    title = md("**SUPPLEMENTARY TABLE A**"),
+    subtitle = "Six-Year Averages by University, 2021–2026"
+  ) %>%
+  cols_label(
+    school = "University",
+    internationals = "International Players",
+    transfers = "Transfers",
+    upperclassmen = "Upperclassmen",
+    roster_size = "Roster Size",
+    league_pct = "Conference PCT (%)",
+    playoff_rate = "Playoff Rate (%)"
+  ) %>%
+  fmt_number(
+    columns = -school,
+    decimals = 2
+  ) %>%
+  cols_align(
+    align = "center",
+    columns = -school
+  ) %>%
+  cols_align(
+    align = "left",
+    columns = school
+  ) %>%
+  tab_source_note(
+    source_note = "Note: All values represent averages across six seasons (2021–2026)."
+  ) %>%
+  tab_options(
+    table.font.names = "Times New Roman",
+    table.font.size = 16,
+    table.background.color = "white",
+    heading.align = "center",
+    data_row.padding = px(5),
+    table_body.hlines.style = "none"
+  )
+```
+
+## Supplementary Figure A — Evolution of Roster Experience
+
+```{r}
+experience_trends <- soccer %>%
+  group_by(season) %>%
+  summarise(
+    "Freshmen" = mean(freshmen),
+    "Sophomores" = mean(sophomores),
+    "Juniors" = mean(juniors),
+    "Seniors" = mean(seniors),
+    "Fifth-Years" = mean(fifth_years),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    cols = -season,
+    names_to = "Class",
+    values_to = "Average"
+  ) %>%
+  mutate(
+    Class = factor(
+      Class,
+      levels = c("Freshmen", "Sophomores", "Juniors",
+                 "Seniors", "Fifth-Years")
+    )
+  )
+
+ggplot(experience_trends,
+       aes(x = factor(season), y = Average, fill = Class)) +
+  geom_col(width = 0.65,
+           position = position_stack(reverse = TRUE)) +
+  scale_fill_manual(values = c(
+    "Freshmen" = "#A6BDDB",
+    "Sophomores" = "#4575B4",
+    "Juniors" = "darkblue",
+    "Seniors" = "darkgreen",
+    "Fifth-Years" = "darkred"
+  )) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    title = "SUPPLEMENTARY FIGURE A",
+    subtitle = "Evolution of Roster Experience, 2021–2026",
+    x = "Season",
+    y = "Average Players per Team",
+    fill = NULL
+  ) +
+  theme_classic(base_family = "Times New Roman",
+                base_size = 14) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5),
+    legend.position = "bottom",
+    legend.text = element_text(size = 10)
+  )
+```
+
