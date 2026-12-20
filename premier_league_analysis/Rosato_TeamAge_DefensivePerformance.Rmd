@@ -1,0 +1,523 @@
+---
+title: "The Effect of Team Age on Defensive Performance in the Premier League"
+author: "Adric Rosato"
+date: "2026-05-06"
+output:
+  html_document:
+    df_print: paged
+  pdf_document:
+    number_sections: true
+fontsize: 12pt
+geometry: margin=1in
+linestretch: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center"
+)
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(readxl)
+  library(fixest)
+  library(modelsummary)
+  library(knitr)
+  library(ggplot2)
+})
+```
+
+\begin{abstract}
+This paper examines whether average team age affects defensive performance in the English Premier League. Using ten seasons of Premier League team data from 2015/16 through 2024/25, the paper analyzes whether older teams concede fewer goals over the course of a season. The dependent variable is total goals conceded, while the main independent variable is average team age weighted by minutes played across the season. The analysis controls for team market value, average possession, fouls committed, and shots on target against. The paper uses a baseline ordinary least squares model, a controlled ordinary least squares model, and a preferred team and season fixed effects model. The results suggest that average team age has little relationship with goals conceded in the baseline model, but becomes negatively associated with goals conceded after controls and fixed effects are included. Overall, the findings suggest that experience, positioning, communication, and tactical discipline contribute to a stronger defense after accounting for differences in team resources, playing style, and defensive pressure.
+\end{abstract}
+
+# Introduction
+
+Professional soccer teams constantly balance experience and athleticism when constructing their rosters. Older players may have better positioning, tactical discipline and awareness, leadership, and decision making. Younger players may provide more speed, stamina, recovery ability, and physical intensity. This creates an important question for clubs: does age improve defensive performance, or can teams become too old defensively?
+
+This paper asks: **How does average team age affect goals conceded in professional soccer?**
+
+The main hypothesis is that older teams will concede fewer goals, holding other team characteristics constant. The economic and social logic is that experience can improve defensive decision-making. More experienced players may be less likely to take risks in dangerous areas and be more used to the environment and style. Therefore, these traits should reduce defensive mistakes and reduce goals conceded.
+
+However, the relationship may be complicated because of differences in team quality and playing style. Richer clubs may be better defensively simply because they can afford the highest quality players. Teams with more possession may concede fewer goals  because they spend less time defending. Teams that allow more shots on target are more likely to concede regardless of age. However, that can come from playing a less risk-averse, free-flowing, attacking style in possession. For this reason, the paper estimates models with and without controls and then uses team and season fixed effects as the preferred empirical strategy.
+
+This question is well suited for applied microeconomics because it studies how a measurable input, team age, relates to a measurable performance outcome. The empirical strategy begins with a simple regression specification, then adds relevant control variables, and finally uses team and season fixed effects to account for unobserved differences across clubs and seasons.
+
+# Literature Review
+
+Prior research suggests that age can affect athletic performance through experience, decision-making, risk behavior, and physical ability.
+
+Pinilla-Arbex et al. (2024) study cognitive development and decision making in basketball and find that decision making generally improves with age and experience. The study compares multiple player age groups, including youth and senior adult players. This is relevant to soccer because defending depends heavily on anticipation, positioning, and tactical judgment. Although the study focuses on basketball players rather than elite professional soccer players, it provides supporting evidence for the broader relationship between experience and decision making in sports.
+
+Dohmen et al. (2011) examine individual risk attitudes using large scale survey and behavioral data and find that age is associated with lower levels of risk taking behavior. The authors show that individuals generally become more risk averse over time. This is important in soccer because defensive mistakes often result from risky decisions, such as aggressive positioning, challenges, or  dangerous passes in defensive areas. If older players are more risk averse, teams with older squads may concede fewer goals over the course of a season.
+
+However, age may also reduce physical performance. García-Calvo et al. (2023) study professional soccer players in Spain's LaLiga across four seasons from 2015/16 through 2018/19 and find that player age influences match physical performance (especially high intensity running and sprinting activity). The study divides players into young, middle aged, and senior groups and finds that younger players generally complete more high intensity actions than older players. This is important because defending in modern soccer consists of high physical demands, especially in high tempo leagues. If older players are less effective in the physical area of the game, older teams may be more vulnerable defensively despite the better experience and tactical awareness
+
+Dendir (2016) studies professional European soccer players and examines how player age relates to market value and overall performance. Using data from top European leagues, the paper finds that soccer players generally reach their peak performance years between ages 25 and 27 before it begins to decline as players become older. Fair (2008) studies how player performance changes with age in Major League Baseball and finds that athletic performance tends to improve early in a player’s career before gradually declining later on. These studies are relevant because they support the idea that there is a balance of physical prowess and experience that will maximize performance. 
+
+Unlike much of the existing literature, which focuses on individual player performance, this research paper analyzes defensive outcomes at the team level.
+
+# Data
+
+Across the ten seasons of English Premier League data (2015/16 through 2024/25), each observation represents one club in one season. The final dataset contains 200 teams observations, representing 20 Premier League clubs across 10 seasons. The data comes from FBref and Transfermarkt.
+
+The dependent variable is total goals conceded during the league season. The main independent variable is average team age (weighted by minutes played). The dataset also includes team market value, average possession, fouls committed, shots on target against, and the competition season.
+
+Market value controls for overall team quality because more valuable teams are likely to have better players, conceding fewer goals regardless of age. This control is especially important because Premier League market values have grown substantially over time and there is a large disparity between the top and bottom clubs. Average possession controls for playing style because teams that keep the ball more often spend less time defending. Shots on target against controls for defensive pressure and style in possession. Teams that allow more dangerous shots are more likely to concede. Fouls committed controls for defensive aggression and discipline.
+
+
+```{r}
+#data
+raw_df <- read_excel("premierleaguedata.xlsx")
+```
+
+```{r}
+df <- raw_df |>
+  transmute(
+    team_name = as.factor(`TEAM NAME`),
+    season = as.factor(`SEASON`),
+    season_label = as.character(`SEASON`),
+    season_start = readr::parse_number(season_label),
+    goals_conceded = as.numeric(`GOALS CONCEDED`),
+    average_age = as.numeric(`AVERAGE AGE`),
+    market_value = as.numeric(`MARKET VALUE (MILLIONS OF EUROS)`),
+    average_possession = as.numeric(`AVERAGE POSSESSION`),
+    fouls_committed = as.numeric(`FOULS COMMITTED`),
+    shots_on_target_against = as.numeric(`SHOTS ON TARGET AGAINST`)
+  ) |>
+  arrange(season_start, team_name)
+```
+
+# Summary Statistics
+
+```{r}
+summary_table <- df |>
+  select(
+    goals_conceded,
+    average_age,
+    market_value,
+    average_possession,
+    fouls_committed,
+    shots_on_target_against
+  ) |>
+  summarise(
+    across(
+      everything(),
+      list(
+        N = ~length(.),
+        Mean = ~mean(.),
+        SD = ~sd(.),
+        Min = ~min(.),
+        Max = ~max(.)
+      ),
+      .names = "{.col}_{.fn}"
+    )
+  ) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = c("Variable", ".value"),
+    names_pattern = "(.+)_(N|Mean|SD|Min|Max)"
+  ) |>
+  mutate(
+    Variable = recode(
+      Variable,
+      goals_conceded = "Goals Conceded",
+      average_age = "Average Team Age",
+      market_value = "Market Value (Millions of Euros)",
+      average_possession = "Average Possession",
+      fouls_committed = "Fouls Committed",
+      shots_on_target_against = "Shots on Target Against"
+    )
+  )
+
+summary_table |>
+  kable(
+    digits = 2,
+    caption = "Table 1: Summary Statistics"
+  )
+```
+The summary statistics show substantial variation in defensive performance, financial resources, and playing style across Premier League clubs. Teams conceded an average of 53.77 goals per season, with values ranging from 22 to 104 goals conceded. Average team age was 26.71 years, with relatively low variation across clubs. Market value varied significantly across the sample. This reflects the large financial differences between top clubs and the smaller teams. Average possession, fouls committed, and shots on target against also varied considerably. This suggests meaningful differences in team tactics and style across observations. These differences support the use of regression analysis with controls and fixed effects to isolate the true relationship between age and defensive performance.
+
+
+# Year-by-Year Data Overview
+
+```{r}
+year_table <- df |>
+  group_by(season) |>
+  summarise(
+    `Number of Clubs` = n(),
+    `Average Goals Conceded` = mean(goals_conceded),
+    `Lowest Goals Conceded` = min(goals_conceded),
+    `Highest Goals Conceded` = max(goals_conceded),
+    `Average Team Age` = mean(average_age),
+    `Average Market Value` = mean(market_value),
+    `Average Possession` = mean(average_possession),
+    `Average Fouls Committed` = mean(fouls_committed),
+    `Average Shots on Target Against` = mean(shots_on_target_against),
+    .groups = "drop"
+  ) |>
+  arrange(season)
+
+year_table |>
+  kable(
+    digits = 2,
+    caption = "Table 2: Year-by-Year Premier League Summary"
+  )
+```
+The year by year summary statistics show that defensive outcomes and financial resources changed noticeably across the sample period. Average goals conceded remained relatively stable between 2015/16 and 2022/23, generally ranging between 51 and 54 goals per season, before rising sharply to 62.30 goals in 2023/24. The 2023/24 season also recorded the highest maximum goals conceded value in the sample at 104 goals.
+
+Average team age remained relatively stable throughout the ten season period, generally staying between 26 and 27 years old. In contrast, average market value increased substantially over time, showing the rapid financial growth of the Premier League and reinforces the importance of controlling for market value in the regression analysis.
+
+Fouls committed and shots on target against fluctuated a lot. Overall, the year by year data suggest that squad age remained fairly constant, while defensive outcomes and financial conditions changed considerably across the sample period.
+
+```{r}
+best_worst_defense <- df |>
+  group_by(season) |>
+  summarise(
+    `Best defensive team` = as.character(team_name[which.min(goals_conceded)]),
+    `Fewest goals conceded` = min(goals_conceded),
+    `Worst defensive team` = as.character(team_name[which.max(goals_conceded)]),
+    `Most goals conceded` = max(goals_conceded),
+    .groups = "drop"
+  ) |>
+  arrange(season)
+
+best_worst_defense |>
+  kable(
+    caption = "Table 3: Best and Worst Defensive Teams by Season"
+  )
+```
+The best and worst defensive teams by season further illustrate the large variation in defensive performance across Premier League clubs. Manchester City, Liverpool, Arsenal, and Tottenham appeared repeatedly as the strongest defensive teams during the sample period. Promoted or lower table "yo-yo" clubs such as Norwich City, Sheffield United, Fulham, and Southampton frequently recorded the highest goals conceded.
+
+The table also highlights how extreme defensive outcomes became in certain seasons. Sheffield United conceded 104 goals in 2023/24, the highest value in the sample. In the same season, Arsenal only conceded 29 goals. This shows the differences in player quality and ultimately: on the field product.
+
+# Market Value Growth Across the Sample
+
+Because the dataset covers ten seasons, market value is not constant over time. Premier League club values have risen substantially, so the market value control helps account for changes in team resources and spending power across seasons ( due to new ownership, for example).
+
+```{r}
+market_growth <- df |>
+  group_by(season) |>
+  summarise(
+    `Total Market Value` = sum(market_value),
+    `Average Market Value` = mean(market_value),
+    `Median Market Value` = median(market_value),
+    .groups = "drop"
+  ) |>
+  arrange(season) |>
+  mutate(
+    `Growth in Average Market Value Since First Season (%)` =
+      100 * (`Average Market Value` / first(`Average Market Value`) - 1),
+    `Growth in Total Market Value Since First Season (%)` =
+      100 * (`Total Market Value` / first(`Total Market Value`) - 1)
+  )
+
+market_growth |>
+  kable(
+    digits = 2,
+    caption = "Table 4: Market Value Growth Over Time"
+  )
+```
+The market value data show substantial financial growth in the Premier League over the sample period. Average club market value increased from €242.90 million in 2015/16 to €631.82 million in 2024/25. That is a growth of more than 160 percent. Total league market value also rose from approximately €4.86 billion to €12.64 billion in that same period.
+
+
+# Descriptive Figures
+
+```{r, fig.width=6.5, fig.height=4}
+ggplot(df, aes(x = average_age, y = goals_conceded)) +
+  geom_point(size = 2, alpha = 0.7) +
+  geom_smooth(method = "lm", se = FALSE) +
+  theme_bw() +
+  labs(
+    title = "Figure 1: Average Team Age and Goals Conceded",
+    x = "Average Team Age",
+    y = "Goals Conceded"
+  )
+```
+
+Figure 1 shows little visible relationship between average team age and goals conceded in the raw data. The fitted regression line is nearly flat. Average age alone does not strongly explain defensive performance across clubs. The wide dispersion of observations signals that other factors likely play an important role in determining goals conceded. This provides an early indication that regression models with controls and fixed effects is necessary to isolate the relationship between age and defensive performance more accurately.
+
+
+```{r, fig.width=6.5, fig.height=4}
+ggplot(market_growth, aes(x = season, y = `Average Market Value`, group = 1)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  theme_bw() +
+  labs(
+    title = "Figure 2: Average Premier League Market Value Over Time",
+    x = "Season",
+    y = "Average Market Value (Millions of Euros)"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+Again, Figure 2 demonstrates the rapid financial growth of the Premier League. Rising broadcasting revenues, increased global commercialization, larger sponsorship deals, and transfer market inflation all contributed to higher player valuations during this period. Although market values generally increased over time, there was some short term fluctuation across seasons. For example, average market value declined slightly in 2019/20 (likely due to Covid and not having ticket sales) before continuing its upward trend.
+
+```{r, fig.width=6.5, fig.height=4}
+year_table |>
+  ggplot(aes(x = season, y = `Average Team Age`, group = 1)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  theme_bw() +
+  labs(
+    title = "Figure 3: Average Team Age by Season",
+    x = "Season",
+    y = "Average Team Age"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Figure 3 shows that average team age remained relatively stable throughout the sample period but gradually trended downward over time. Aside from a temporary increase between 2020/21 and 2021/22, the average age of Premier League squads generally declined during the later seasons in the sample. Commonly noted by Premier League experts, the Premier League has become increasingly demanding physically over the past decade. ESPN analysis from 2025 using Gradient Sports tracking data shows that Premier League players sprint more often, cover more sprint distance, and reach higher top speeds than players in any other major European league. This is important because modern defending in the Premier League requires constant pressing, recovery runs, transitions, and high intensity movement both on and off the ball. That could explain this trend. The modern game could be transitioning and there could be a growing demand for younger, faster, and more athletic players. 
+
+
+```{r, fig.width=6.5, fig.height=4}
+year_table |>
+  ggplot(aes(x = season, y = `Average Goals Conceded`, group = 1)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  theme_bw() +
+  labs(
+    title = "Figure 4: Average Goals Conceded by Season",
+    x = "Season",
+    y = "Average Goals Conceded"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+Figure 4 shows that average goals conceded remained relatively stable for most of the sample period, with normal fluctuations across seasons. However, goals conceded increased sharply in 2023/24 before declining again in 2024/25. One possible explanation is that the 2023/24 season featured several defensively weak clubs that conceded unusually high numbers of goals (this is the season Sheffield United conceded 104 goals and Luton Town conceded 84 goals). Although defensive performance improved somewhat in 2024/25, average goals conceded still remained above many earlier seasons in the sample.
+
+# Correlation Analysis
+
+Before estimating the regression models, the analysis examines simple correlations between goals conceded and the main explanatory variables. This does not establish causality, but it provides an initial view of the raw relationships in the data.
+
+```{r}
+correlation_table <- df |>
+  select(
+    goals_conceded,
+    average_age,
+    market_value,
+    average_possession,
+    fouls_committed,
+    shots_on_target_against
+  ) |>
+  cor()
+
+colnames(correlation_table) <- c(
+  "Goals Conceded",
+  "Average Age",
+  "Market Value",
+  "Possession",
+  "Fouls",
+  "Shots on Target Against"
+)
+
+rownames(correlation_table) <- colnames(correlation_table)
+
+correlation_table |>
+  kable(
+    digits = 3,
+    caption = "Table 5: Correlation Matrix"
+  )
+```
+
+The correlation matrix provides an initial view of the relationships between the main variables in the dataset. Goals conceded has almost no simple correlation with average team age, with a correlation coefficient of only 0.018. The raw relationship between age and defensive performance is weak before controlling for other team characteristics.
+
+In contrast, goals conceded is strongly positively correlated with shots on target against, with a correlation of 0.847. This is expected because teams that allow more dangerous shots are more likely to concede goals. Goals conceded is also negatively correlated with both market value and possession, suggesting that wealthier teams and teams that control possession generally concede fewer goals.
+
+Market value and possession are themselves strongly positively correlated, with a coefficient of 0.766. This likely reflects the fact that stronger and more expensive teams tend to have the ability to keep the ball more. With this matrix, it has highlighted how important controlling these factors is when estimating the relationship between age and goals conceded.
+
+
+
+
+
+```{r}
+year_correlations <- df |>
+  group_by(season) |>
+  summarise(
+    `Correlation: Age and Goals Conceded` =
+      cor(average_age, goals_conceded),
+    `Correlation: Market Value and Goals Conceded` =
+      cor(market_value, goals_conceded),
+    `Correlation: Possession and Goals Conceded` =
+      cor(average_possession, goals_conceded),
+    `Correlation: Shots on Target Against and Goals Conceded` =
+      cor(shots_on_target_against, goals_conceded),
+    .groups = "drop"
+  ) |>
+  arrange(season)
+
+year_correlations |>
+  kable(
+    digits = 3,
+    caption = "Table 6: Year-by-Year Correlations with Goals Conceded"
+  )
+```
+
+The year by year correlations show that the relationship between average team age and goals conceded was inconsistent across seasons. In some seasons, such as 2017/18 and 2020/21, older teams were associated with conceding more goals. In other seasons, such as 2022/23 and 2024/25, older teams were associated with conceding fewer goals. The simple relationship between age and defensive performance is relatively weak.
+
+In contrast, the correlations involving market value, possession, and shots on target against were far more consistent across seasons. Market value and possession were negatively correlated with goals conceded in every season. Shots on target against maintained a very strong positive correlation with goals conceded throughout the sample period, often exceeding 0.80. 
+
+# Empirical Strategy
+
+The analysis estimates three regression specifications to examine whether average team age is associated with goals conceded in the Premier League. Each model progressively adds additional controls in order to improve the credibility of the estimated relationship between age and defensive performance.
+
+The first model is a baseline ordinary least squares regression:
+
+$$
+GoalsConceded_{it} =
+\beta_0 +
+\beta_1 AverageAge_{it} +
+\varepsilon_{it}
+$$
+
+This model estimates the raw relationship between average team age and goals conceded without controlling for other team characteristics. It serves as a starting point for the analysis.
+
+The second model adds controls for market value, possession, fouls committed, and shots on target against:
+
+$$
+GoalsConceded_{it} =
+\beta_0 +
+\beta_1 AverageAge_{it} +
+\beta_2 MarketValue_{it} +
+\beta_3 Possession_{it} +
+\beta_4 Fouls_{it} +
+\beta_5 ShotsOnTargetAgainst_{it} +
+\varepsilon_{it}
+$$
+
+Including these controls helps account for observable differences across clubs. Market value is included as a measure of overall squad quality, possession captures differences in style of play, fouls committed reflects aspects of defensive aggression and discipline, and shots on target against measures the amount of dangerous defensive pressure faced by a team. Compared to the baseline model, this provides a more accurate estimate of the relationship between age and goals conceded after accounting for important team level characteristics.
+
+The third model is preferred. It is a team and season fixed effects model:
+
+$$
+GoalsConceded_{it} =
+\beta_1 AverageAge_{it} +
+\beta_2 MarketValue_{it} +
+\beta_3 Possession_{it} +
+\beta_4 Fouls_{it} +
+\beta_5 ShotsOnTargetAgainst_{it} +
+\mu_i +
+\tau_t +
+\varepsilon_{it}
+$$
+
+In this equation, \(i\) represents the team and \(t\) represents the season. Team fixed effects, \(\mu_i\), control for stable differences across clubs that are difficult to measure directly, such as long run financial strength, recruitment strategy, fan support, organizational structure, and historical club identity. Season fixed effects, \(\tau_t\), control for league wide factors that may affect all teams in a given season, including tactical trends, playing environments, and broader changes across the league.
+
+The fixed effects specification improves the analysis by comparing clubs to themselves over time rather than only comparing different clubs to each other. Instead of asking whether older teams generally concede fewer goals than younger teams, the model examines whether the same club tends to concede fewer goals during seasons in which its average age is higher relative to its own historical average. This helps reduce omitted variable bias from stable differences across clubs and provides a more credible estimate of the relationship between age and defensive performance.
+
+
+
+```{r}
+model1 <- lm(
+  goals_conceded ~ average_age,
+  data = df
+)
+```
+
+```{r}
+model2 <- lm(
+  goals_conceded ~ average_age +
+    market_value +
+    average_possession +
+    fouls_committed +
+    shots_on_target_against,
+  data = df
+)
+```
+
+```{r}
+model3 <- feols(
+  goals_conceded ~ average_age +
+    market_value +
+    average_possession +
+    fouls_committed +
+    shots_on_target_against |
+    team_name + season,
+  data = df,
+)
+```
+
+
+# Regression Results
+
+```{r}
+modelsummary(
+  list(
+    "OLS" = model1,
+    "OLS + Controls" = model2,
+    "Team and Season Fixed Effects" = model3
+  ),
+  stars = TRUE,
+  fmt = 3,
+  gof_omit = "IC|Log|Adj|F|RMSE",
+  coef_map = c(
+    "average_age" = "Average Age",
+    "market_value" = "Market Value",
+    "average_possession" = "Average Possession",
+    "fouls_committed" = "Fouls Committed",
+    "shots_on_target_against" = "Shots on Target Against"
+  ),
+  title = "Table 7: Regression Results"
+)
+```
+The regression results show that average team age has little relationship with goals conceded in the baseline OLS specification, where the coefficient is small and statistically insignificant. However, once controls for market value, possession, fouls committed, and shots on target against are included, the coefficient on average age becomes negative and statistically significant. In the controlled OLS model, a one year increase in average team age is associated with approximately 1.25 fewer goals conceded per season, holding the other variables constant.
+
+In the team and season fixed effects model, after controlling for team specific and season specific factors, the coefficient on average age remains negative and statistically significant. The fixed effects estimate suggests that a one year increase in average team age is associated with approximately 1.53 fewer goals conceded per season. Because the model compares clubs to themselves over time, the results suggest that when a club becomes older relative to its own previous age, it tends to concede fewer goals. This finding is consistent with the hypothesis that experience, positioning, communication, and tactical discipline may improve defensive performance over the course of a season.
+
+The control variables also produce intuitive results as noted previously. Market value has a negative and statistically significant coefficient, showing that wealthier teams generally concede fewer goals. Shots on target against has a large positive and highly statistically significant coefficient across both specifications, indicating that defensive pressure is strongly associated with goals conceded. Possession and fouls committed were not statistically significant after controls were included.
+
+The fixed effects model produces the strongest overall fit, with an $R^2$ of 0.822 and a within $R^2$ of 0.612. Overall, the regression results suggest that average team age is associated with improved defensive performance after accounting for team quality, playing style, and defensive pressure.
+
+
+# Results Discussion
+
+The results show that the relationship between average team age and goals conceded depends heavily on the specification being estimated. In the baseline OLS model, average age has a small positive coefficient of 0.240 and is not statistically significant. This means that, before accounting for other team characteristics, there is essentially no clear raw relationship between age and defensive performance. This is consistent with the correlation matrix, where the correlation between average age and goals conceded was only 0.018.
+
+However, the relationship changes once controls are added. In the OLS model with controls, the coefficient on average age becomes negative and statistically significant. The estimate suggests that a one year increase in average team age is associated with about 1.25 fewer goals conceded per season, holding market value, possession, fouls committed, and shots on target against constant. This change from the baseline model suggests that the raw relationship between age and goals conceded was being masked by other team characteristics.
+
+The team and season fixed effects model produces a very similar result. In this model, the coefficient on average age is negative and statistically significant, with an estimate of about 1.53 fewer goals conceded for each additional year of average team age. Because this model includes team fixed effects, the interpretation is based on within club changes over time. In other words, when the same club becomes older relative to its own average across the sample period, it tends to concede fewer goals, holding the other variables constant.
+
+The control variables also help explain defensive performance. Market value is negative and statistically significant in both the controlled OLS model and the fixed effects model. This suggests that more valuable teams tend to concede fewer goals, which is consistent with the idea that wealthier clubs are able to build stronger squads. This is especially important in this dataset because average Premier League market value increased from €242.90 million in 2015 to €631.82 million in 2024, an increase of about 160 percent. Since financial resources changed so much over the sample period, controlling for market value is necessary to avoid confusing the effect of age with the effect of squad quality.
+
+Shots on target against is the strongest and most consistent predictor of goals conceded. Its coefficient is positive and highly statistically significant in both models with controls. In the fixed effects model, one additional shot on target against is associated with about 0.283 additional goals conceded. This result is expected because shots on target against directly measure the amount of dangerous defensive pressure a team faces. The correlation matrix also supports this result, since shots on target against had a correlation of 0.847 with goals conceded.
+
+Average possession and fouls committed are not statistically significant in the regression models after the other controls are included. This does not mean that possession or fouling never matter for defensive performance. Instead, it suggests that once market value, shots on target against, team fixed effects, and season fixed effects are accounted for, these variables do not independently explain much additional variation in goals conceded in this dataset.
+
+Overall, the results support the main hypothesis that older teams tend to concede fewer goals after controlling for team quality, playing style, and defensive pressure. The baseline relationship is weak, but the controlled and fixed effects models suggest that age is negatively associated with goals conceded. This pattern is consistent with the idea that experience, communication, positioning, and tactical discipline can improve defensive organization. At the same time, the results also show that age is only one part of defensive performance. Team quality and defensive pressure, especially market value and shots on target against, are also important predictors of goals conceded.
+
+# Biases and Limitations
+
+Although the fixed effects model is the preferred specification, several limitations remain. Omitted variable bias may remain. The model controls for several important factors, including market value, possession, fouls committed, shots on target against, team fixed effects, and season fixed effects. However, there are still variables that are difficult to measure and may change over time. Coaching quality, player technique, injuries, goalkeeper performance, formation, and schedule difficulty could all affect goals conceded. If these factors are also related to average team age, then the age coefficient may still be biased.
+
+Also, average team age may hide important differences across positions. Age may matter differently for goalkeepers, center backs, fullbacks, midfielders, and forwards. For example, an older goalkeeper may not have the same defensive implications as an older fullback, since the physical demands of those positions are different. A team with older defenders and younger attackers could also have the same average age as a team with younger defenders and older attackers. In that case, the defensive meaning of age would be very different. Because the dataset uses average team age, it cannot fully separate these position specific effects. There also may be a point at which older players are harmful to defensive performance. If the average squad age was closer to the mid-thirties, that would probably not be a strong defensive squad. It is probably up until a certain age at which the experience makes a positive impact, but the physical deterioration counteracts that.
+
+Finally, the sample includes only Premier League clubs from 2015/16 through 2024/25. This is useful because it keeps the league setting consistent, but it also limits the ability to generalize. The relationship between age and defensive performance may differ in other leagues, lower divisions, or international competitions. The Premier League is the most wealthy, physically intense, and tactically competitive, so the findings should be interpreted within that context.
+
+Despite these limitations, the fixed effects strategy is the best available approach for this dataset. It improves on a simple cross sectional comparison by using within club variation over time. This means the preferred model does not simply compare older clubs to younger clubs, but instead examines whether the same club tends to concede fewer goals in seasons when its average age is higher.
+
+# Conclusion
+
+This paper examines whether average team age affects defensive performance in the English Premier League using team season data from 2015/16 through 2024/25. While the raw relationship between age and goals conceded is weak, the regression results suggest that older teams generally perform better defensively after accounting for differences in squad quality, playing style, and defensive pressure.
+
+One of the most important findings is that the relationship between age and defensive performance only becomes visible after controls and fixed effects are included. This suggests that age alone is not enough to explain defensive outcomes. Instead, the defensive benefits of experience appear to operate alongside other important factors such as overall squad quality and the ability to limit dangerous scoring opportunities.
+
+The findings support the idea that experienced squads may benefit from stronger communication, positioning, tactical awareness, and decision making over the course of a season. At the same time, defensive success is heavily influenced by broader team structure and quality. This paper highlights the trade-off clubs face when building squads. Younger teams may provide more athleticism and intensity, while older teams may benefit from greater composure and organization. The results suggest that successful defensive teams are not simply the oldest or youngest teams in the league, but rather teams that balance experience with overall quality, tactical discipline, and the ability to reduce defensive pressure over a full season.
+
+# Citations
+
+Dendir, Seife. 2016. “When Do Soccer Players Peak? A Note.” *Journal of Sports Analytics* 2 (2): 89--105.
+
+Dohmen, Thomas, Armin Falk, David Huffman, Uwe Sunde, Jürgen Schupp, and Gert G. Wagner. 2011. “Individual Risk Attitudes: Measurement, Determinants, and Behavioral Consequences.” *Journal of the European Economic Association* 9 (3): 522--550.
+
+Fair, Ray C. 2008. “Estimated Age Effects in Baseball.” *Journal of Quantitative Analysis in Sports* 4 (1).
+
+García-Calvo, Tomás, et al. 2023. “Does Player Age Influence Match Physical Performance?” *Biology of Sport*.
+
+Pinilla-Arbex, Javier, et al. 2024. “Cognitive Development and Decision Making in Basketball.” *Journal of Human Kinetics*.
+
+*FBref*. “Premier League Statistics.” Accessed May 2026. https://fbref.com/en/comps/9/Premier-League-Stats.
+
+*Transfermarkt*. “Premier League Market Values.” Accessed May 2026. https://www.transfermarkt.com/premier-league/startseite/wettbewerb/GB1.
+
+O’Hanlon, Ryan. 2025. “Why the Premier League Is Such a Tough Leap from Other Leagues for Players.” *ESPN*, August 5, 2025. https://www.espn.com/soccer/story/_/id/45902141/why-premier-league-such-tough-leap-other-leagues-players.
